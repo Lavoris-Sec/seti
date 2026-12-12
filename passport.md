@@ -1,0 +1,1161 @@
+# Технический паспорт учебной сети
+
+### Как пользоваться паспортом
+
+Если нужно проследить путь конкретного ПК, сначала найдите его в таблице конечных устройств. По таблице кабелей определите имя и номер порта коммутатора. По таблице VLAN сопоставьте сегмент, подсеть и шлюз. Для DHCP-клиента адрес в таблице аренд показывает сохранённую выдачу сервера. Текущий адрес после запуска смотрят на самом ПК через `ipconfig /all`. Если проверяете резервирование, используйте таблицу ролей HSRP и конфигурацию обоих L3. Для объяснений терминов и команд есть общий курс и отдельные лабораторные. [Общий курс](theory.md) · [Оглавление](README.md)
+
+Вариант 14, домен `kalenkov.loc`, Cisco Packet Tracer 9.0.1. Итоговое состояние сверено 10 декабря 2026 года по `lab8.pkt`. История опирается на сохранения ЛР 3–8 и журнал работ.
+
+Итоговая сеть использует LACP trunk между двумя L3 и HSRPv2 для VLAN 2–6. Параметры устройств, DHCP-аренды и конфигурации IOS приведены по сохранению. Результаты проверок переключения шлюза записаны по журналу работ.
+
+- [Состав, адресация и кабели](#topology)
+- [Пулы DHCP](#dhcp-pools)
+- [EtherChannel](#etherchannel)
+- [HSRP и проверки переключения](#hsrp)
+- [История по сохранениям](#history)
+- [Расхождения с методичками и проверки](#verification)
+- [Полные конфигурации IOS](#ios-configs)
+
+<a id="topology"></a>
+
+## 1 Состав сети и имена устройств
+
+| Имя в схеме | Hostname IOS | Модель | Назначение |
+| --- | --- | --- | --- |
+| Multilayer Switch2 | SW_L3_1 | 3650-24PS | VTP server, SVI .2, предпочтительный HSRP Active для VLAN 2–4 и 6 |
+| Multilayer Switch1 | SW_L3_2 | 3650-24PS | VTP client, SVI .3, предпочтительный HSRP Active для VLAN 5 |
+| Switch1 | SW_L2_1 | 2960-24TT | PC0 и PC1 |
+| Switch2 | SW_L2_2 | 2960-24TT | PC2 и PC3 |
+| Switch3 | SW_L2_3 | 2960-24TT | PC5 и PC4 |
+| Router0 | Router | 2911 | Подключён, но не настроен для передачи трафика |
+| Server0 | — | Server-PT | DHCP-сервер |
+| PC0–PC5 | — | PC-PT | Шесть DHCP-клиентов |
+| PC6 | — | PC-PT | ПК управления с DHCP |
+| Power Distribution Device0 | — | Power Distribution Device | Вспомогательное устройство питания |
+
+Всего 15 объектов устройств: 5 коммутаторов, 1 маршрутизатор, 1 сервер, 7 ПК и 1 устройство питания. В сетевой части 19 медных соединений, из них четыре входят в Po1. IOS L2-коммутаторов — 15.0, L3 — 16.3.2, Router0 — 15.1.
+
+Удобный ориентир: Multilayer Switch2 в графическом поле — это SW_L3_1, а Multilayer Switch1 — SW_L3_2. Номер в подписи значка не совпадает с номером hostname.
+
+## 2 VLAN и план адресации
+
+| VLAN | Имя в файле | Подсеть | Диапазон хостов | Broadcast | VIP HSRP |
+| --- | --- | --- | --- | --- | --- |
+| 2 | buhgalter | 10.14.2.0/24 | 10.14.2.1–254 | 10.14.2.255 | 10.14.2.1 |
+| 3 | qa | 10.14.3.0/24 | 10.14.3.1–254 | 10.14.3.255 | 10.14.3.1 |
+| 4 | dev | 10.14.4.0/24 | 10.14.4.1–254 | 10.14.4.255 | 10.14.4.1 |
+| 5 | managment | 10.14.5.0/24 | 10.14.5.1–254 | 10.14.5.255 | 10.14.5.1 |
+| 6 | server | 10.14.6.0/24 | 10.14.6.1–254 | 10.14.6.255 | 10.14.6.1 |
+
+VLAN 1 — default, SVI Vlan1 на коммутаторах выключен и не имеет IP. В базе также присутствуют стандартные VLAN 1002–1005. Написание managment сохранено как в проекте. VLAN 3 и 4 называются qa и dev; в методичке они названы hr и workers. Имена отделов адаптированы, номера VLAN сохранены.
+
+Каждая из пяти проектных /24-подсетей содержит 254 допустимых адреса хостов. Маска интерфейса Server0 исправлена на 255.255.255.0 и согласована с VLAN 6. Все SVI и рабочие DHCP-пулы также используют /24.
+
+| Устройство | SVI или интерфейс | IP и маска | Шлюз |
+| --- | --- | --- | --- |
+| SW_L3_1 | Vlan2–Vlan6 | 10.14.X.2 /24, X = 2…6 | Маршрутизация подключённых сетей |
+| SW_L3_2 | Vlan2–Vlan6 | 10.14.X.3 /24, X = 2…6 | Маршрутизация подключённых сетей |
+| SW_L2_1 | Vlan5 | 10.14.5.4 /24 | 10.14.5.2 |
+| SW_L2_2 | Vlan5 | 10.14.5.5 /24 | 10.14.5.2 |
+| SW_L2_3 | Vlan5 | 10.14.5.6 /24 | 10.14.5.2 |
+| PC6 | FastEthernet0 | 10.14.5.11 /24, DHCP-аренда | 10.14.5.1 |
+| Server0 | FastEthernet0 | 10.14.6.254 /24, static | 10.14.6.2 |
+
+## 3 Полная таблица физических соединений
+
+| Сторона A | Порт A | Сторона B | Порт B | Кабель |
+| --- | --- | --- | --- | --- |
+| SW_L3_2 | Gi1/0/23 | PC6 | Fa0 | Прямой |
+| PC0 | Fa0 | SW_L2_1 | Fa0/1 | Прямой |
+| SW_L2_2 | Fa0/1 | PC2 | Fa0 | Прямой |
+| SW_L2_2 | Fa0/2 | PC3 | Fa0 | Прямой |
+| PC5 | Fa0 | SW_L2_3 | Fa0/1 | Прямой |
+| SW_L2_1 | Fa0/2 | PC1 | Fa0 | Прямой |
+| PC4 | Fa0 | SW_L2_3 | Fa0/2 | Прямой |
+| SW_L3_2 | Gi1/0/1 | SW_L2_3 | Gi0/1 | Перекрёстный |
+| SW_L3_1 | Gi1/0/3 | Server0 | Fa0 | Прямой |
+| SW_L3_1 | Gi1/0/1 | SW_L2_1 | Gi0/1 | Перекрёстный |
+| SW_L3_1 | Gi1/0/2 | SW_L2_2 | Gi0/1 | Перекрёстный |
+| Router0 | Gi0/0 | SW_L3_1 | Gi1/0/4 | Прямой |
+| SW_L3_1 | Gi1/0/5 | SW_L3_2 | Gi1/0/5 | Перекрёстный, Po1 |
+| SW_L3_1 | Gi1/0/6 | SW_L3_2 | Gi1/0/6 | Перекрёстный, Po1 |
+| SW_L3_1 | Gi1/0/7 | SW_L3_2 | Gi1/0/7 | Перекрёстный, Po1 |
+| SW_L3_1 | Gi1/0/24 | SW_L3_2 | Gi1/0/24 | Перекрёстный, Po1 |
+| SW_L2_3 | Gi0/2 | SW_L3_1 | Gi1/0/21 | Перекрёстный |
+| SW_L2_1 | Gi0/2 | SW_L3_2 | Gi1/0/2 | Перекрёстный |
+| SW_L2_2 | Gi0/2 | SW_L3_2 | Gi1/0/3 | Перекрёстный |
+
+Дополнительные резервные соединения, пропущенные в старом паспорте: SW_L3_1 Gi1/0/21 ↔ SW_L2_3 Gi0/2; SW_L3_2 Gi1/0/2 ↔ SW_L2_1 Gi0/2; SW_L3_2 Gi1/0/3 ↔ SW_L2_2 Gi0/2.
+
+| Коммутатор | Явно задан trunk | Подключённые порты без явного mode trunk |
+| --- | --- | --- |
+| SW_L3_1 | Gi1/0/1, Gi1/0/2, Po1 (Gi1/0/5–7 и Gi1/0/24) | Gi1/0/21; Gi1/0/4 к Router0 также без специальной настройки |
+| SW_L3_2 | Gi1/0/1, Po1 (Gi1/0/5–7 и Gi1/0/24) | Gi1/0/2, Gi1/0/3 |
+| Все три L2 | Gi0/1, Gi0/2 | Нет среди межкоммутаторных подключений |
+
+На трёх резервных портах L3 нельзя записывать «настроен switchport mode trunk»: команды нет. Для Catalyst 3650 режим по умолчанию — dynamic auto, поэтому при trunk на другом конце возможно согласование через DTP. Рабочий режим надо смотреть через show interfaces trunk и show interfaces … switchport. По одному отсутствию команды нельзя объявлять эти линии неработающими.
+
+Ни на одном коммутаторе нет ограничения switchport trunk allowed vlan 2-6. Поэтому «VLAN 2–6» — перечень используемых пользовательских VLAN, а не настроенный allowed list. Native VLAN явно не менялся.
+
+[Cisco — режимы trunk и значения по умолчанию для Catalyst 3650](https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst3650/software/release/16-3/configuration_guide/b_163_consolidated_3650_cg/b_163_consolidated_3650_cg_chapter_010001110.html)
+
+## 4 Конечные устройства и DHCP аренды
+
+| ПК | MAC | Режим | Аренда сервера или static IP | Шлюз | DNS |
+| --- | --- | --- | --- | --- | --- |
+| PC0 | 0060.7083.C2C1 | DHCP | 10.14.2.10 | 10.14.2.1 | 10.14.6.254 |
+| PC1 | 0060.4729.0996 | DHCP | 10.14.3.10 | 10.14.3.1 | 10.14.6.254 |
+| PC2 | 0030.F2D8.B4BC | DHCP | 10.14.4.10 | 10.14.4.1 | 10.14.6.254 |
+| PC3 | 000A.F307.62DE | DHCP | 10.14.4.11 | 10.14.4.1 | 10.14.6.254 |
+| PC4 | 0030.A30D.756E | DHCP | 10.14.3.12 | 10.14.3.1 | 10.14.6.254 |
+| PC5 | 0030.F26B.9B66 | DHCP | 10.14.2.12 | 10.14.2.1 | 10.14.6.254 |
+| PC6 | 0001.C79B.C358 | DHCP | 10.14.5.11 | 10.14.5.1 | 10.14.6.254 |
+
+Поля текущего IP и маски на интерфейсах PC0–PC6 пусты в XML. IP в таблице получены из аренд Server0 по MAC. Шлюзы `.1` подтверждены в параметрах DHCP-пулов и сохранённых полях шлюза всех семи ПК. PC6 использует DHCP с ЛР 6. В итоговом файле его аренда — `10.14.5.11/24`, шлюз — `10.14.5.1`.
+
+Server0: MAC 0001.C96A.D3EB; IP 10.14.6.254; маска 255.255.255.0; шлюз 10.14.6.2; собственный DNS-клиент не настроен. Маска /8 из предыдущей ревизии исправлена. Параметры HSRP для VLAN 6 приведены ниже.
+
+## 5 VTP и межвлановая маршрутизация
+
+| Параметр | Сохранённое значение |
+| --- | --- |
+| VTP domain | kalenkov.loc |
+| VTP version | 1 |
+| VTP server | SW_L3_1 |
+| VTP clients | SW_L3_2, SW_L2_1, SW_L2_2, SW_L2_3 |
+| Текущая ревизия базы | 120 на всех пяти коммутаторах |
+| VTP password | Не задан |
+| Пользовательские VLAN | 2, 3, 4, 5, 6 на всех пяти коммутаторах |
+
+На обоих L3-коммутаторах в `lab8.pkt` включены `ip routing` и `ip cef`. Физические SVI SW_L3_1 используют `10.14.X.2/24`, SW_L3_2 — `10.14.X.3/24`. Группы HSRP предоставляют клиентам виртуальные адреса `10.14.X.1`.
+
+На обоих L3-коммутаторах на Vlan2, Vlan3, Vlan4 и Vlan5 прописан ip helper-address 10.14.6.254. На Vlan6 helper отсутствует. После включения ip routing на SW_L3_2 настройка relay присутствует на двух маршрутизирующих устройствах; самостоятельный тест каждого пути relay не выполнялся.
+
+Статических маршрутов и маршрутов по умолчанию в конфигурациях L3 нет. У Router0 интерфейсы Gi0/0–2 сохранены с `shutdown` и без IP-адресов. Канал к SW_L3_1 проложен физически. Выхода в Интернет в проекте нет.
+
+## 6 Rapid PVST и защита клиентских портов
+
+На всех пяти коммутаторах включён spanning-tree mode rapid-pvst. Таблица показывает заданные базовые приоритеты, без добавления VLAN ID. Операционные роли root и состояния портов после сходимости отдельно не снимались.
+
+| VLAN | SW_L3_1 | SW_L3_2 | Предпочитаемый root по настройке |
+| --- | --- | --- | --- |
+| 2 | 4096 | 8192 | SW_L3_1 |
+| 3 | 4096 | 8192 | SW_L3_1 |
+| 4 | 4096 | 8192 | SW_L3_1 |
+| 5 | 8192 | 4096 | SW_L3_2 |
+| 6 | 4096 | 8192 | SW_L3_1 |
+
+| Коммутатор | Порт | Настройка стоимости | Физический сосед |
+| --- | --- | --- | --- |
+| SW_L2_1 | Gi0/1 | VLAN 3 cost 80000 | SW_L3_1 |
+| SW_L2_1 | Gi0/2 | VLAN 2 cost 80000 | SW_L3_2 |
+| SW_L2_3 | Gi0/1 | VLAN 3 cost 80000 | SW_L3_2 |
+| SW_L2_3 | Gi0/2 | VLAN 2 cost 80000 | SW_L3_1 |
+| SW_L2_2 | Gi0/1 и Gi0/2 | Явных cost нет | Оба L3 |
+
+Одинаковые номера uplink-портов на SW_L2_1 и SW_L2_3 ведут к разным L3. Поэтому фраза «VLAN 2 через Gi0/1 к SW_L3_1, VLAN 3 через Gi0/2 к SW_L3_2» не подходит сразу к обоим коммутаторам. У SW_L2_3 Gi0/1 ведёт к SW_L3_2. Это важно при объяснении путей трафика; окончательный путь определяется результатом STP, а не одной строкой cost.
+
+PortFast и BPDU Guard включены на Fa0/1 и Fa0/2 всех трёх L2, на SW_L3_1 Gi1/0/3 к серверу и на SW_L3_2 Gi1/0/23 к PC6. На межкоммутаторных портах эти команды не заданы. Измерения «перестроение менее 1 секунды» в паспорте не заявляются.
+
+## 7 Port Security и DHCP Snooping
+
+| Порты | Access VLAN | Port Security | PortFast и BPDU Guard | DHCP Snooping |
+| --- | --- | --- | --- | --- |
+| SW_L2_1 Fa0/1; Fa0/2 | 2; 3 | Включён, max 2, protect | Включены | Untrusted, limit rate 10 |
+| SW_L2_2 Fa0/1; Fa0/2 | 4; 4 | Включён, max 2, protect | Включены | Untrusted, limit rate 10 |
+| SW_L2_3 Fa0/1; Fa0/2 | 2; 3 | Включён, max 2, protect | Включены | Untrusted, limit rate 10 |
+| Все L2 Gi0/1; Gi0/2 | Trunk | Не задан | Не заданы | Trust |
+| SW_L3_1 Gi1/0/3 | 6 | Не задан | Включены | Snooping на L3 не включён |
+| SW_L3_2 Gi1/0/23 | 5 | Не задан | Включены | Нет snooping limit rate 10 |
+
+Port Security настроен на шести клиентских портах трёх L2, а не только SW_L2_1. Статические secure MAC и sticky-команды отсутствуют. Ограничивается число изучаемых MAC; режим protect отбрасывает трафик нарушающего адреса после достижения лимита. Это не равнозначно строгой привязке ПК к одному заранее известному MAC и не доказывает блокировку любого MAC-spoofing.
+
+```text
+ip dhcp snooping vlan 2-5
+no ip dhcp snooping information option
+ip dhcp snooping
+! На Gi0/1 и Gi0/2 каждого L2
+ip dhcp snooping trust
+! На Fa0/1 и Fa0/2 каждого L2
+ip dhcp snooping limit rate 10
+```
+
+Этот набор присутствует на SW_L2_1, SW_L2_2 и SW_L2_3. На L3 snooping и trust-команд нет: пометки DHCP Snooping Trust у серверного порта и межъядерного соединения в старом паспорте были лишними. Защита применяется на уровне доступа L2; PC6 подключён непосредственно к L3 и не имеет такого же ограничения.
+
+Строка ip dhcp snooping verify mac-address в running-config не отображается. Это не доказательство выключенной проверки: на Catalyst она может быть включена по умолчанию. Точный статус Packet Tracer следует проверить через show ip dhcp snooping. Проверка сопоставляет source MAC Ethernet и client hardware address DHCP; это не универсальная проверка подлинности клиента.
+
+[Cisco — значения DHCP Snooping по умолчанию на Catalyst 2960-X](https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst2960x/software/15-2_7_e/configuration_guide/b_1527e_consolidated_2960x_cg/m_sec_dhcp_cg.html)
+
+В файлах flash L2-коммутаторов сохранены записи snooping-binding. Это дополнительное подтверждение ранее сформированных привязок, а не актуальный вывод оперативной таблицы после нового запуска:
+
+### SW_L2_1 сохранённые привязки
+
+```text
+10.14.2.10 2 0060.7083.C2C1 0 FastEthernet0/1                            25e35911
+10.14.3.10 3 0060.4729.0996 0 FastEthernet0/2                            1ab9d656
+```
+
+### SW_L2_2 сохранённые привязки
+
+```text
+10.14.4.10 4 0030.F2D8.B4BC 0 FastEthernet0/1                            54712644
+10.14.4.11 4 000A.F307.62DE 0 FastEthernet0/2                            8e58c02c
+```
+
+### SW_L2_3 сохранённые привязки
+
+```text
+10.14.2.12 2 0030.F26B.9B66 0 FastEthernet0/1                            42564e4a
+10.14.3.12 3 0030.A30D.756E 0 FastEthernet0/2                            b163d571
+```
+
+<a id="dhcp-pools"></a>
+
+## 8 DHCP пулы и службы Server0
+
+DHCP включён на FastEthernet0 Server0. Есть четыре рабочих пула и стандартный serverPool. Срок аренды в сохранённых параметрах — 86 400 000 мс, то есть 24 часа; reservations отсутствуют.
+
+| Пул | Сеть и маска | Диапазон | Максимум | Шлюз | DNS |
+| --- | --- | --- | --- | --- | --- |
+| buhgalter_pool | 10.14.2.0 /24 | 10.14.2.10–10.14.2.59 | 50 | 10.14.2.1 | 10.14.6.254 |
+| qa_pool | 10.14.3.0 /24 | 10.14.3.10–10.14.3.59 | 50 | 10.14.3.1 | 10.14.6.254 |
+| dev_pool | 10.14.4.0 /24 | 10.14.4.10–10.14.4.59 | 50 | 10.14.4.1 | 10.14.6.254 |
+| management_pool | 10.14.5.0 /24 | 10.14.5.10–10.14.5.59 | 50 | 10.14.5.1 | 10.14.6.254 |
+| serverPool | 10.14.6.0 /24 | 10.14.6.0–10.14.6.254 | 255 | 0.0.0.0 | 0.0.0.0 |
+
+serverPool теперь относится к 10.14.6.0/24, START_IP = 10.14.6.0, END_IP = 10.14.6.254, MAX_USERS = 255. Сохранённых аренд этого пула нет. Диапазон некорректен: включает адрес сети .0 и занятые .1 (VIP HSRP), .2 (SW_L3_1), .3 (SW_L3_2), .254 (Server0). Шлюз и DNS пула — 0.0.0.0. Следует определить, нужен ли DHCP в серверной VLAN, и ограничить диапазон свободными адресами. Текущая конфигурация не является безопасным пулом для VLAN 6; автоматическое изменение интерфейсных параметров сервера не гарантирует корректность стандартного пула.
+
+В DHCP выдаётся DNS 10.14.6.254, однако DNS_SERVER/ENABLED на Server0 равен 0, база записей пуста. Поэтому настроена выдача адреса DNS, но не работающий DNS-сервис. Пинг по IP и разрешение имён — разные проверки.
+
+Пулы VLAN 2–4 начинаются с .10 и захватывают часть резерва .4–.20 из VLAN-методички. В текущем файле это действительные параметры; при строгом следовании исходному IP-плану диапазоны следует согласовать, например начиная с .21. Это предложение для следующей ревизии, а не уже внесённое изменение.
+
+<a id="history"></a>
+
+## 9 История по сохранениям
+
+| Сохранение | Подтверждённое состояние и изменения |
+| --- | --- |
+| [`lab3.pkt`](lab3.md) | Отдельная схема с шестью ПК в `192.168.10.0/24`, тремя L2 и одним L3, девятью кабелями. На Fa0/2–3 каждого L2 задано `maximum 2`, `violation protect`. На L3 созданы SVI VLAN 10/20/30. |
+| [`lab4.pkt`](lab4.md) | Переход на схему варианта 14 с 13 медными линиями. VLAN 2–6, домен `kalenkov.loc`, VTP v1, ревизия 10. PC0–PC6 и Server0 имеют `/8`. SVI обоих L3 с `/24`; `ip routing` сохранён на SW_L3_1. |
+| [`lab4_full.pkt`](lab4.md) | Сохраняет те же 13 соединений. PC0–PC6 исправлены на `/24`; Server0 всё ещё `/8`. На шести Fa0/1–2 выставлен Port Security. У SW_L2_3 Fa0/1 переведён во VLAN 2, Fa0/2 — во VLAN 3. Описания портов остались от прежней расстановки. Ревизия VTP 50. |
+| [`lab5.pkt`](lab5.md) | Три новых резервных линии, всего 16. На L2 для Gi0/2 явно установлен trunk. Добавлены Rapid PVST+, приоритеты корня, port cost и PortFast/BPDU Guard. PC6 статический `10.14.5.100/24`, Server0 `/8`, маршрутизация по-прежнему только на SW_L3_1. Ревизия VTP 60. |
+| [`lab6.pkt`](lab6.md) | Те же 16 линий. DHCP на Server0, relay на обоих L3, snooping на L2, PC0–PC6 настроены на DHCP. Маска Server0 `/24`. В текущем снимке VTP 90 и таблица аренд пуста. В ранее проверенном снимке VTP 80 и семь аренд. |
+| [`lab7.pkt`](lab7.md) | Добавлены три кабеля. Вместе с существующим Gi1/0/24 они входят в LACP Po1. На обоих L3 заполнен `startup-config`. Пулы DHCP всё ещё выдают шлюз `.2`. VTP 110. |
+| [`lab8.pkt`](lab8.md) | Po1 сохранён. На обоих L3 включён `ip cef` и записан HSRPv2 для VLAN 2–6 с VIP `.1` и preempt. Четыре рабочих пула DHCP переведены на `.1`. VTP 120. |
+
+<a id="etherchannel"></a>
+
+### ЛР 7. EtherChannel
+
+На SW_L3_1 четыре интерфейса Gi1/0/5–7 и Gi1/0/24 используют `channel-group 1 mode active`, на SW_L3_2 те же интерфейсы — `channel-group 1 mode passive`. На участниках и на Po1 задан `switchport mode trunk`. Конфигурация проверена в приложении и подтверждена в `startup-config` обоих L3. Отдельная схема с двумя 2960-24TT и двумя линиями Fa0/1–2 описана в журнале. PAgP указан как запланированный стенд. [Команды и теория ЛР 7](lab7.md)
+
+<a id="hsrp"></a>
+
+### ЛР 8. HSRPv2 и виртуальные шлюзы
+
+На обоих L3 на Vlan2–Vlan6 применены `standby version 2`, `standby X ip 10.14.X.1` и `standby X preempt`. Приоритет 110 у предпочтительного Active, у партнёра 100 по умолчанию. Конфигурации обоих L3 записаны в NVRAM.
+
+| VLAN и группа | VIP | Предпочтительный Active, 110 | Предпочтительный Standby, 100 |
+| --- | --- | --- | --- |
+| 2 | `10.14.2.1` | SW_L3_1 | SW_L3_2 |
+| 3 | `10.14.3.1` | SW_L3_1 | SW_L3_2 |
+| 4 | `10.14.4.1` | SW_L3_1 | SW_L3_2 |
+| 5 | `10.14.5.1` | SW_L3_2 | SW_L3_1 |
+| 6 | `10.14.6.1` | SW_L3_1 | SW_L3_2 |
+
+В строке VLAN 3 методички указан SW_L2_2. В сохранении и журнале SW_L3_1 имеет приоритет 110 для этой группы. Рабочие DHCP-пулы переведены со шлюза `.2` на `.1`. Собственный шлюз Server0 остался `10.14.6.2`, шлюз управления SW_L2_1–3 — `10.14.5.2`. `serverPool` по-прежнему содержит шлюз `0.0.0.0`.
+
+По журналу работ `show standby brief` на обоих L3 подтвердил Active/Standby, 110/100, preempt и VIP. На DHCP-клиентах, включая PC6, проверили получение `.1`. При поочерёдном отключении L3 проверили смену роли. Замера времени сходимости и матрицы ping в журнале нет. [Команды и теория ЛР 8](lab8.md)
+
+<a id="verification"></a>
+
+## 10 Расхождения с методичками и состояние сети
+
+| Приоритет | Факт в сохранённой сети | Что учесть |
+| --- | --- | --- |
+| Высокий | Server0 и SW_L2_1–3 используют статические шлюзы `.2` | Эти устройства продолжают зависеть от физических SVI SW_L3_1 |
+| Средний | DNS-служба выключена, DHCP выдаёт её адрес | Если нужны имена — настроить DNS и записи, затем проверить |
+| Высокий | serverPool 10.14.6.0–254 /24 включает адрес сети и занятые статические адреса | Определить назначение и ограничить пул свободными адресами |
+| Средний | Три резервных L3-порта без mode trunk | Проверить согласованный режим; при необходимости задать явно |
+| Средний | DHCP .10–.59 пересекает резерв .4–.20 | Согласовать с исходным IP-планом |
+| Низкий | Description SW_L2_3 Fa0/1 и Fa0/2 перепутаны | Fa0/1 → PC5 buhgalter; Fa0/2 → PC4 qa |
+| Выполнено | PC6 DHCP; аренда 10.14.5.11 /24 | Обновлено в паспорте |
+| Выполнено | Server0 10.14.6.254 /24 | Маска согласована с VLAN 6 |
+| Выполнено | SW_L3_2 ip routing в running-config и startup-config | Маршрутизация включена и сохранена |
+| Учёт | Port Security на всех трёх L2 | Исправлено в этом паспорте |
+| Учёт | Trust и rate limit на L3 отсутствуют | Не приписывать им защиту, которой нет |
+| Учёт | `startup-config` на обоих L3 содержит настройки Po1 и HSRP | Для CEF в running-config записано `ip cef`, в startup-config — `no ip cef`. У трёх L2 и Router0 поле startup-config пусто |
+| Проверка | Журнал подтверждает переключение роли HSRP | Время сходимости и сквозная связность отдельно не замерены |
+
+## 11 Команды для быстрой проверки в Cisco
+
+Команды предназначены для просмотра рабочего состояния. Поддержка отдельных вариантов синтаксиса зависит от устройства Packet Tracer.
+
+| Где | Команды | Что проверить |
+| --- | --- | --- |
+| Каждый коммутатор | show running-config; show startup-config | Фактические и сохранённые настройки |
+| Каждый коммутатор | show vlan brief; show vtp status | VLAN, домен, режим и ревизия |
+| Каждый коммутатор | show interfaces trunk | Рабочие trunk и allowed/forwarding VLAN |
+| Резервные L3-порты | show interfaces gigabitEthernet1/0/21 switchport (SW_L3_1); аналогично 1/0/2 и 1/0/3 на SW_L3_2 | Административный и операционный режим |
+| Оба L3 | show ip interface brief; show ip route | SVI up/up и маршрутизация |
+| Все коммутаторы | show spanning-tree vlan 2; show spanning-tree vlan 3; show spanning-tree vlan 5 | Root, роли, cost и состояния |
+| Все L2 | show port-security interface fastEthernet0/1; аналогично Fa0/2 | Лимит, secure MAC, violations |
+| Все L2 | show ip dhcp snooping; show ip dhcp snooping binding | VLAN, trust, rate и MAC verification |
+| PC0–PC6 | ipconfig /all | Текущий адрес, маска, шлюз, DNS |
+| Оба L3 | show etherchannel summary; show standby brief | Состояние EtherChannel и HSRP |
+
+Минимальная проверка связности: PC0↔PC5, PC1↔PC4, PC2↔PC3 внутри VLAN; затем между VLAN и к 10.14.6.254. Отдельно проверить PC6, получение новых DHCP-аренд, DNS по имени при включённой службе и восстановление при отключении одного uplink. Потерю первых пакетов из-за ARP нужно отделять от устойчивого отказа. Проверку переключения при отключении линии выполняют на копии проекта.
+
+## 12 Источники и контрольные суммы
+
+- [Исходные Markdown-файлы GitHub, коммит `2430052`](https://github.com/Lavoris-Sec/seti/tree/2430052).
+- Методичка `ip_адресация_деление_сети_на_подсети.docx` и готовый отчёт ЛР 2 из каталога `lab2` использованы для расчётной части в разделе [IPv4 и подсети](theory.md#ipv4).
+- Методички `switching arp console l2 security.docx`, `лабораторная работа VLAN  4.0.docx`, `Лабораторая работа STP.docx` и `Изучение_протокола_DHCP_dhcp_relay_dhcp_snooping_mrk.docx` использованы в соответствующих практических разделах.
+- Методички `[7] Лабораторная_работа_агрегиирование_каналов_2_0.docx` и `[8] FHRP Лаба.docx`, журнал команд и проверок пользователя.
+- Сохранённые `.pkt` прочитаны локально с помощью [конвертера Packet Tracer](https://github.com/jeamxn/cisco-pka-to-xml). Просмотр не записывал данные в исходные файлы.
+
+| Файл | Байты | SHA-256 |
+| --- | ---: | --- |
+| `lab3.pkt` | 68267 | `891e9b7fd804ba9ae1ab30feff76da083664cf7717d30872272b6fa780a8aef4` |
+| `lab4.pkt` | 88760 | `ca9aca174fd01f8b1979d4455064a3e478f226b911211eeb7e32855e46d45667` |
+| `lab4_full.pkt` | 92777 | `19648a980f369a79ca7be9ec1f931b8d16d4d5cfa1f9d41eb9e225de45a83829` |
+| `lab5.pkt` | 94998 | `496a4b64b7f842f65c69034c8972dc3fead4a5595a8090c0faa6957f1491ba67` |
+| `lab6.pkt` | 97207 | `cd6ac17e43a662f13850627b398af257f35c2a7190d2c08476651547fa4578b8` |
+| `lab7.pkt` | 98544 | `7cddbb528e8910d1e3fadfa5eb46c48d70f5997c8d0c2d7e2e0195624be312dd` |
+| `lab8.pkt` | 99792 | `21f8b94f7c2be15e0516857fb65152b5414f7ae4b50a62a03bc56ad091fff01f` |
+
+<a id="ios-configs"></a>
+
+## 13 Приложение с конфигурациями устройств
+
+Ниже полный текст RUNNINGCONFIG каждого IOS-устройства из `lab8.pkt`. VLAN database и VTP учитываются отдельно в разделах выше: не все параметры Packet Tracer представлены в running-config. Команды приведены как снимок сохранённого состояния.
+
+### SW_L3_1
+
+```text
+!
+version 16.3.2
+no service timestamps log datetime msec
+no service timestamps debug datetime msec
+no service password-encryption
+!
+hostname SW_L3_1
+!
+!
+no profinet
+!
+!
+!
+!
+!
+!
+ip cef
+ip routing
+!
+no ipv6 cef
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+spanning-tree mode rapid-pvst
+spanning-tree vlan 2-4,6 priority 4096
+spanning-tree vlan 5 priority 8192
+!
+!
+!
+!
+!
+!
+interface Port-channel1
+ switchport mode trunk
+!
+interface GigabitEthernet1/0/1
+ switchport mode trunk
+!
+interface GigabitEthernet1/0/2
+ switchport mode trunk
+!
+interface GigabitEthernet1/0/3
+ switchport access vlan 6
+ switchport mode access
+ spanning-tree portfast
+ spanning-tree bpduguard enable
+!
+interface GigabitEthernet1/0/4
+!
+interface GigabitEthernet1/0/5
+ switchport mode trunk
+ channel-group 1 mode active
+!
+interface GigabitEthernet1/0/6
+ switchport mode trunk
+ channel-group 1 mode active
+!
+interface GigabitEthernet1/0/7
+ switchport mode trunk
+ channel-group 1 mode active
+!
+interface GigabitEthernet1/0/8
+!
+interface GigabitEthernet1/0/9
+!
+interface GigabitEthernet1/0/10
+!
+interface GigabitEthernet1/0/11
+!
+interface GigabitEthernet1/0/12
+!
+interface GigabitEthernet1/0/13
+!
+interface GigabitEthernet1/0/14
+!
+interface GigabitEthernet1/0/15
+!
+interface GigabitEthernet1/0/16
+!
+interface GigabitEthernet1/0/17
+!
+interface GigabitEthernet1/0/18
+!
+interface GigabitEthernet1/0/19
+!
+interface GigabitEthernet1/0/20
+!
+interface GigabitEthernet1/0/21
+!
+interface GigabitEthernet1/0/22
+!
+interface GigabitEthernet1/0/23
+!
+interface GigabitEthernet1/0/24
+ switchport mode trunk
+ channel-group 1 mode active
+!
+interface GigabitEthernet1/1/1
+!
+interface GigabitEthernet1/1/2
+!
+interface GigabitEthernet1/1/3
+!
+interface GigabitEthernet1/1/4
+!
+interface Vlan1
+ no ip address
+ shutdown
+!
+interface Vlan2
+ mac-address 0010.11e9.2701
+ ip address 10.14.2.2 255.255.255.0
+ ip helper-address 10.14.6.254
+ standby version 2
+ standby 2 ip 10.14.2.1
+ standby 2 priority 110
+ standby 2 preempt
+!
+interface Vlan3
+ mac-address 0010.11e9.2702
+ ip address 10.14.3.2 255.255.255.0
+ ip helper-address 10.14.6.254
+ standby version 2
+ standby 3 ip 10.14.3.1
+ standby 3 priority 110
+ standby 3 preempt
+!
+interface Vlan4
+ mac-address 0010.11e9.2703
+ ip address 10.14.4.2 255.255.255.0
+ ip helper-address 10.14.6.254
+ standby version 2
+ standby 4 ip 10.14.4.1
+ standby 4 priority 110
+ standby 4 preempt
+!
+interface Vlan5
+ mac-address 0010.11e9.2704
+ ip address 10.14.5.2 255.255.255.0
+ ip helper-address 10.14.6.254
+ standby version 2
+ standby 5 ip 10.14.5.1
+ standby 5 preempt
+!
+interface Vlan6
+ mac-address 0010.11e9.2705
+ ip address 10.14.6.2 255.255.255.0
+ standby version 2
+ standby 6 ip 10.14.6.1
+ standby 6 priority 110
+ standby 6 preempt
+!
+ip classless
+!
+ip flow-export version 9
+!
+!
+!
+!
+!
+!
+!
+line con 0
+!
+line aux 0
+!
+line vty 0 4
+ login
+!
+!
+!
+!
+end
+```
+
+### SW_L3_2
+
+```text
+!
+version 16.3.2
+no service timestamps log datetime msec
+no service timestamps debug datetime msec
+no service password-encryption
+!
+hostname SW_L3_2
+!
+!
+no profinet
+!
+!
+!
+!
+!
+!
+ip cef
+ip routing
+!
+no ipv6 cef
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+spanning-tree mode rapid-pvst
+spanning-tree vlan 5 priority 4096
+spanning-tree vlan 2-4,6 priority 8192
+!
+!
+!
+!
+!
+!
+interface Port-channel1
+ switchport mode trunk
+!
+interface GigabitEthernet1/0/1
+ switchport mode trunk
+!
+interface GigabitEthernet1/0/2
+!
+interface GigabitEthernet1/0/3
+!
+interface GigabitEthernet1/0/4
+!
+interface GigabitEthernet1/0/5
+ switchport mode trunk
+ channel-group 1 mode passive
+!
+interface GigabitEthernet1/0/6
+ switchport mode trunk
+ channel-group 1 mode passive
+!
+interface GigabitEthernet1/0/7
+ switchport mode trunk
+ channel-group 1 mode passive
+!
+interface GigabitEthernet1/0/8
+!
+interface GigabitEthernet1/0/9
+!
+interface GigabitEthernet1/0/10
+!
+interface GigabitEthernet1/0/11
+!
+interface GigabitEthernet1/0/12
+!
+interface GigabitEthernet1/0/13
+!
+interface GigabitEthernet1/0/14
+!
+interface GigabitEthernet1/0/15
+!
+interface GigabitEthernet1/0/16
+!
+interface GigabitEthernet1/0/17
+!
+interface GigabitEthernet1/0/18
+!
+interface GigabitEthernet1/0/19
+!
+interface GigabitEthernet1/0/20
+!
+interface GigabitEthernet1/0/21
+!
+interface GigabitEthernet1/0/22
+!
+interface GigabitEthernet1/0/23
+ switchport access vlan 5
+ switchport mode access
+ spanning-tree portfast
+ spanning-tree bpduguard enable
+!
+interface GigabitEthernet1/0/24
+ switchport mode trunk
+ channel-group 1 mode passive
+!
+interface GigabitEthernet1/1/1
+!
+interface GigabitEthernet1/1/2
+!
+interface GigabitEthernet1/1/3
+!
+interface GigabitEthernet1/1/4
+!
+interface Vlan1
+ no ip address
+ shutdown
+!
+interface Vlan2
+ mac-address 0002.17c4.b801
+ ip address 10.14.2.3 255.255.255.0
+ ip helper-address 10.14.6.254
+ standby version 2
+ standby 2 ip 10.14.2.1
+ standby 2 preempt
+!
+interface Vlan3
+ mac-address 0002.17c4.b802
+ ip address 10.14.3.3 255.255.255.0
+ ip helper-address 10.14.6.254
+ standby version 2
+ standby 3 ip 10.14.3.1
+ standby 3 preempt
+!
+interface Vlan4
+ mac-address 0002.17c4.b803
+ ip address 10.14.4.3 255.255.255.0
+ ip helper-address 10.14.6.254
+ standby version 2
+ standby 4 ip 10.14.4.1
+ standby 4 preempt
+!
+interface Vlan5
+ mac-address 0002.17c4.b804
+ ip address 10.14.5.3 255.255.255.0
+ ip helper-address 10.14.6.254
+ standby version 2
+ standby 5 ip 10.14.5.1
+ standby 5 priority 110
+ standby 5 preempt
+!
+interface Vlan6
+ mac-address 0002.17c4.b805
+ ip address 10.14.6.3 255.255.255.0
+ standby version 2
+ standby 6 ip 10.14.6.1
+ standby 6 preempt
+!
+ip classless
+!
+ip flow-export version 9
+!
+!
+!
+!
+!
+!
+!
+line con 0
+!
+line aux 0
+!
+line vty 0 4
+ login
+!
+!
+!
+!
+end
+```
+
+### SW_L2_1
+
+```text
+!
+version 15.0
+no service timestamps log datetime msec
+no service timestamps debug datetime msec
+no service password-encryption
+!
+hostname SW_L2_1
+!
+!
+!
+!
+!
+ip dhcp snooping vlan 2-5
+no ip dhcp snooping information option
+ip dhcp snooping
+!
+spanning-tree mode rapid-pvst
+spanning-tree extend system-id
+!
+interface FastEthernet0/1
+ description Connected to PC0(buhgalter)
+ switchport access vlan 2
+ ip dhcp snooping limit rate 10
+ switchport mode access
+ switchport port-security
+ switchport port-security maximum 2
+ switchport port-security violation protect
+ spanning-tree portfast
+ spanning-tree bpduguard enable
+!
+interface FastEthernet0/2
+ description Connected to PC1 (qa)
+ switchport access vlan 3
+ ip dhcp snooping limit rate 10
+ switchport mode access
+ switchport port-security
+ switchport port-security maximum 2
+ switchport port-security violation protect
+ spanning-tree portfast
+ spanning-tree bpduguard enable
+!
+interface FastEthernet0/3
+!
+interface FastEthernet0/4
+!
+interface FastEthernet0/5
+!
+interface FastEthernet0/6
+!
+interface FastEthernet0/7
+!
+interface FastEthernet0/8
+!
+interface FastEthernet0/9
+!
+interface FastEthernet0/10
+!
+interface FastEthernet0/11
+!
+interface FastEthernet0/12
+!
+interface FastEthernet0/13
+!
+interface FastEthernet0/14
+!
+interface FastEthernet0/15
+!
+interface FastEthernet0/16
+!
+interface FastEthernet0/17
+!
+interface FastEthernet0/18
+!
+interface FastEthernet0/19
+!
+interface FastEthernet0/20
+!
+interface FastEthernet0/21
+!
+interface FastEthernet0/22
+!
+interface FastEthernet0/23
+!
+interface FastEthernet0/24
+!
+interface GigabitEthernet0/1
+ ip dhcp snooping trust
+ switchport mode trunk
+ spanning-tree vlan 3 cost 80000
+!
+interface GigabitEthernet0/2
+ ip dhcp snooping trust
+ switchport mode trunk
+ spanning-tree vlan 2 cost 80000
+!
+interface Vlan1
+ no ip address
+ shutdown
+!
+interface Vlan5
+ ip address 10.14.5.4 255.255.255.0
+!
+ip default-gateway 10.14.5.2
+!
+!
+!
+!
+line con 0
+!
+line vty 0 4
+ login
+line vty 5 15
+ login
+!
+!
+!
+!
+end
+```
+
+### SW_L2_2
+
+```text
+!
+version 15.0
+no service timestamps log datetime msec
+no service timestamps debug datetime msec
+no service password-encryption
+!
+hostname SW_L2_2
+!
+!
+!
+!
+!
+ip dhcp snooping vlan 2-5
+no ip dhcp snooping information option
+ip dhcp snooping
+!
+spanning-tree mode rapid-pvst
+spanning-tree extend system-id
+!
+interface FastEthernet0/1
+ description Connected to PC2 (dev)
+ switchport access vlan 4
+ ip dhcp snooping limit rate 10
+ switchport mode access
+ switchport port-security
+ switchport port-security maximum 2
+ switchport port-security violation protect
+ spanning-tree portfast
+ spanning-tree bpduguard enable
+!
+interface FastEthernet0/2
+ description Connected to PC3 (dev)
+ switchport access vlan 4
+ ip dhcp snooping limit rate 10
+ switchport mode access
+ switchport port-security
+ switchport port-security maximum 2
+ switchport port-security violation protect
+ spanning-tree portfast
+ spanning-tree bpduguard enable
+!
+interface FastEthernet0/3
+!
+interface FastEthernet0/4
+!
+interface FastEthernet0/5
+!
+interface FastEthernet0/6
+!
+interface FastEthernet0/7
+!
+interface FastEthernet0/8
+!
+interface FastEthernet0/9
+!
+interface FastEthernet0/10
+!
+interface FastEthernet0/11
+!
+interface FastEthernet0/12
+!
+interface FastEthernet0/13
+!
+interface FastEthernet0/14
+!
+interface FastEthernet0/15
+!
+interface FastEthernet0/16
+!
+interface FastEthernet0/17
+!
+interface FastEthernet0/18
+!
+interface FastEthernet0/19
+!
+interface FastEthernet0/20
+!
+interface FastEthernet0/21
+!
+interface FastEthernet0/22
+!
+interface FastEthernet0/23
+!
+interface FastEthernet0/24
+!
+interface GigabitEthernet0/1
+ ip dhcp snooping trust
+ switchport mode trunk
+!
+interface GigabitEthernet0/2
+ ip dhcp snooping trust
+ switchport mode trunk
+!
+interface Vlan1
+ no ip address
+ shutdown
+!
+interface Vlan5
+ ip address 10.14.5.5 255.255.255.0
+!
+ip default-gateway 10.14.5.2
+!
+!
+!
+!
+line con 0
+!
+line vty 0 4
+ login
+line vty 5 15
+ login
+!
+!
+!
+!
+end
+```
+
+### SW_L2_3
+
+```text
+!
+version 15.0
+no service timestamps log datetime msec
+no service timestamps debug datetime msec
+no service password-encryption
+!
+hostname SW_L2_3
+!
+!
+!
+!
+!
+ip dhcp snooping vlan 2-5
+no ip dhcp snooping information option
+ip dhcp snooping
+!
+spanning-tree mode rapid-pvst
+spanning-tree extend system-id
+!
+interface FastEthernet0/1
+ description Connected to PC4 (qa)
+ switchport access vlan 2
+ ip dhcp snooping limit rate 10
+ switchport mode access
+ switchport port-security
+ switchport port-security maximum 2
+ switchport port-security violation protect
+ spanning-tree portfast
+ spanning-tree bpduguard enable
+!
+interface FastEthernet0/2
+ description Connected to PC5 (buhgalter)
+ switchport access vlan 3
+ ip dhcp snooping limit rate 10
+ switchport mode access
+ switchport port-security
+ switchport port-security maximum 2
+ switchport port-security violation protect
+ spanning-tree portfast
+ spanning-tree bpduguard enable
+!
+interface FastEthernet0/3
+!
+interface FastEthernet0/4
+!
+interface FastEthernet0/5
+!
+interface FastEthernet0/6
+!
+interface FastEthernet0/7
+!
+interface FastEthernet0/8
+!
+interface FastEthernet0/9
+!
+interface FastEthernet0/10
+!
+interface FastEthernet0/11
+!
+interface FastEthernet0/12
+!
+interface FastEthernet0/13
+!
+interface FastEthernet0/14
+!
+interface FastEthernet0/15
+!
+interface FastEthernet0/16
+!
+interface FastEthernet0/17
+!
+interface FastEthernet0/18
+!
+interface FastEthernet0/19
+!
+interface FastEthernet0/20
+!
+interface FastEthernet0/21
+!
+interface FastEthernet0/22
+!
+interface FastEthernet0/23
+!
+interface FastEthernet0/24
+!
+interface GigabitEthernet0/1
+ ip dhcp snooping trust
+ switchport mode trunk
+ spanning-tree vlan 3 cost 80000
+!
+interface GigabitEthernet0/2
+ ip dhcp snooping trust
+ switchport mode trunk
+ spanning-tree vlan 2 cost 80000
+!
+interface Vlan1
+ no ip address
+ shutdown
+!
+interface Vlan5
+ ip address 10.14.5.6 255.255.255.0
+!
+ip default-gateway 10.14.5.2
+!
+!
+!
+!
+line con 0
+!
+line vty 0 4
+ login
+line vty 5 15
+ login
+!
+!
+!
+!
+end
+```
+
+### Router0
+
+```text
+!
+version 15.1
+no service timestamps log datetime msec
+no service timestamps debug datetime msec
+no service password-encryption
+!
+hostname Router
+!
+!
+!
+!
+!
+!
+!
+!
+ip cef
+no ipv6 cef
+!
+!
+!
+!
+license udi pid CISCO2911/K9 sn FTX1524X7V0-
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+!
+spanning-tree mode pvst
+!
+!
+!
+!
+!
+!
+interface GigabitEthernet0/0
+ no ip address
+ duplex auto
+ speed auto
+ shutdown
+!
+interface GigabitEthernet0/1
+ no ip address
+ duplex auto
+ speed auto
+ shutdown
+!
+interface GigabitEthernet0/2
+ no ip address
+ duplex auto
+ speed auto
+ shutdown
+!
+interface Vlan1
+ no ip address
+ shutdown
+!
+ip classless
+!
+ip flow-export version 9
+!
+!
+!
+!
+!
+!
+!
+line con 0
+!
+line aux 0
+!
+line vty 0 4
+ login
+!
+!
+!
+end
+```
